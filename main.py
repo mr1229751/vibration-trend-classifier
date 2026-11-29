@@ -48,13 +48,15 @@ def mad_sigma(xs, med):
     return 1.4826 * median([abs(x - med) for x in xs])
 
 
-def floor_threshold(values):
+def floor_threshold(values, times=None):
     """Value above which readings count as active, or None if there is no
-    separable inactive floor."""
+    separable inactive floor.  A low cluster that forms a clean temporal
+    prefix or suffix of the series is a regime (the pre-step baseline, or
+    a machine that stopped), not an inactive floor: floor readings
+    interleave with active ones or fill the gaps between active blocks."""
     if len(values) < 6:
         return None
     s = sorted(values)
-    med = median(s)
     gaps = []
     for i in range(len(s) - 1):
         if s[i] > 0 and s[i + 1] / s[i] >= 1.45:
@@ -62,12 +64,18 @@ def floor_threshold(values):
     gaps.sort(reverse=True)
     for _gap, i in gaps:
         low, high = s[: i + 1], s[i + 1:]
-        if len(low) < 2 or len(high) < 4:
+        if len(low) < 3 or len(high) < 4:
             continue
-        if low[-1] > 0.5 * med:
-            continue
+        # The floor may be the majority of readings (a long inactive period
+        # before a short active one), so judge the split by the two sides'
+        # own medians, never by the overall median.
         if median(low) > 0.35 * median(high):
             continue
+        if times is not None:
+            low_t = [t for t, v in zip(times, values) if v <= low[-1]]
+            high_t = [t for t, v in zip(times, values) if v > low[-1]]
+            if low_t and high_t and (max(low_t) < min(high_t) or min(low_t) > max(high_t)):
+                continue  # clean prefix/suffix: a regime, not a floor
         return low[-1]
     return None
 
@@ -146,7 +154,7 @@ def classify(ts, vs):
     if len(ts) != len(vs) or len(ts) == 0:
         return "insufficient_data", None
 
-    thr = floor_threshold(vs)
+    thr = floor_threshold(vs, ts)
     if thr is None:
         pairs = list(zip(ts, vs))
     else:
@@ -200,6 +208,30 @@ def classify(ts, vs):
     peak_i = max(range(n), key=lambda i: L[i])
     peak_elev = L[peak_i] - start_level
 
+    # Rule C / ambiguous tail: the only departure is a short elevated tail
+    # (2..6 readings after glitch removal) that cannot meet the confirmation
+    # requirements (7+ readings spanning 14+ days).  Scan the last few
+    # split points directly, since a short tail barely moves the tail
+    # median used below.
+    for k in range(max(6, n - 6), n - 1):
+        if cts[k - 1] - cts[0] < 10.0:
+            continue
+        tail = L[k:]
+        if len(tail) < 2 or len(tail) > 6:
+            continue
+        pre_med = median(L[max(0, k - 25):k])
+        # Only when the pre-tail series is itself flat: a steep ongoing
+        # rise also lifts its last few readings, and that is not rule C.
+        pre_early = median(L[max(0, k - 25):max(1, k - 12)])
+        pre_late = median(L[max(1, k - 12):k])
+        if abs(pre_late - pre_early) > 0.6 * thresh:
+            continue
+        if median(tail) - pre_med > thresh:
+            mid_t = 0.5 * (cts[k - 1] + cts[k])
+            if cts[-1] - mid_t < 7.0 or len(tail) <= 5:
+                return "insufficient_data", None
+            return "insufficient_data", None
+
     def onset_at(k):
         if k <= 0:
             return cts[0]
@@ -216,6 +248,21 @@ def classify(ts, vs):
     # and came back (possibly to a slightly higher recurring regime).
     if peak_elev > max(thresh, 0.30) and end_elev < 0.55 * peak_elev and 0 < peak_i < n - 2:
         idx = [i for i in range(n) if L[i] > start_level + 0.55 * peak_elev]
+        # A restart transient is not a spike: its elevated cluster is short,
+        # peaks at its very first readings and decays away monotonically.
+        if idx:
+            cl = [idx[0]]
+            for j in idx[1:]:
+                if j - cl[-1] <= 3:
+                    cl.append(j)
+                else:
+                    break
+            if cts[cl[-1]] - cts[cl[0]] < 6.0 and len(cl) >= 3:
+                half = max(1, len(cl) // 2)
+                decay = median([L[i] for i in cl[:half]]) - median([L[i] for i in cl[half:]])
+                peak_pos = max(cl, key=lambda i: L[i])
+                if decay > 0.45 * peak_elev and peak_pos - cl[0] <= 2:
+                    idx = []
         if len(idx) >= 3 and cts[idx[-1]] - cts[idx[0]] >= 2.0:
             k = find_departure(L, cts, start_level, peak_elev, frac=0.30)
             if k is not None:
@@ -242,16 +289,52 @@ def classify(ts, vs):
         best_k, best_diff = max(scan, key=lambda cd: cd[1])
         if best_diff <= thresh:
             return "no_change", None
+        # Immediate-level split: a true step shows almost its full contrast
+        # in the first dozen post readings, while the whole-post scan can
+        # place a big step's split far too early (its post median is pulled
+        # up by the plateau).  If such a split exists, it is the step.
+        imm_k, imm_diff = None, thresh
+        for cand in range(6, n - 6):
+            if cts[cand - 1] - cts[0] < 10.0:
+                continue
+            if n - cand < 7 or cts[-1] - cts[cand] < 14.0:
+                continue
+            local_pre_c = median(L[max(0, cand - 25):cand])
+            d = median(L[cand:cand + 12]) - local_pre_c
+            if d > imm_diff:
+                imm_k, imm_diff = cand, d
+        if imm_k is not None and imm_diff >= 0.75 * best_diff:
+            best_k, best_diff = imm_k, imm_diff
+
         # Shape from the validated split's post segment: a rise keeps
         # growing across the post segment, a step arrives and stays.
-        m1, _m2, m3 = third_medians(L[best_k:])
+        # The first fifth of the post segment is the transition zone (a
+        # step's finite ramp lives there), so growth is measured after it;
+        # a decelerating rise is caught by its still-positive late slope
+        # or by a transition too wide to be a step's finite ramp.
+        post = L[best_k:]
+        skip = max(1, len(post) // 5)
+        m1 = median(post[skip:skip + max(1, len(post) // 3)])
+        m3 = median(post[-max(1, len(post) // 3):])
         local_pre_best = median(L[max(0, best_k - 25):best_k])
         post_elev = m3 - local_pre_best
-        is_rise = m3 - m1 > 0.35 * post_elev
+        late = post[len(post) // 2:]
+        late_slope = median(late[len(late) // 2:]) - median(late[:max(1, len(late) // 2)])
+        width = 0.0
+        i20 = i80 = None
+        for i in range(max(0, best_k - 30), n):
+            if i20 is None and L[i] > local_pre_best + 0.2 * post_elev:
+                i20 = i
+            if i20 is not None and L[i] > local_pre_best + 0.8 * post_elev:
+                i80 = i
+                break
+        if i20 is not None and i80 is not None:
+            width = cts[i80] - cts[i20]
+        is_rise = (m3 - m1 > 0.30 * post_elev) or late_slope > max(0.08, 2.0 * sigma) or width > 10.0
         if is_rise:
             # A gradual rise departs slowly: locate it with a low crossing
             # fraction against the global start level.
-            k = find_departure(L, cts, start_level, end_elev)
+            k = find_departure(L, cts, start_level, end_elev, frac=0.12)
             if k is None:
                 k = best_k
         else:
